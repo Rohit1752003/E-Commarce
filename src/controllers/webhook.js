@@ -6,54 +6,49 @@
     import verifySignature  from '../services/verify.webhook.service.js'
     import PaymentAttempt from "../models/payment_Attempt.model.js";
     import WebhookEvent from "../models/webhookEvent.model.js";
+    import verifyWebHookData from "../helper/verifyWebhookData.js";
 // -----------
 // -------------- 
 
- const verifyWebHookData = (webhookData, paymentAttempt) => {
-    const paymentEntity = webhookData?.payload?.payment?.entity;
+const isPaymentAlreadyCompleted = async (
+    paymentAttemptId,
+    razorpayPaymentId
+) => {
+    const attempt = await PaymentAttempt.findOne({
+    _id: paymentAttemptId,
+    provider: "razorpay"
+}).lean();
 
-    if (!paymentEntity) {
-        throw new AppError(400, "Invalid Webhook Payload");
+    if (
+        !attempt ||
+        attempt.status !== "captured" ||
+        attempt.providerPaymentId !== razorpayPaymentId
+    ) {
+        return false;
     }
 
-    const {
-        id,
-        order_id,
-        amount,
-        currency,
-        status,
-        captured
-    } = paymentEntity;
+    const [payment, order] = await Promise.all([
+        Payment.findOne({
+            _id: attempt.payment,
+            order: attempt.order,
+            status: "paid"
+        }).lean(),
 
-    if (!id || !order_id) {
-        throw new AppError(400, "Payment Details Missing");
-    }
+        Order.findOne({
+            _id: attempt.order,
+            paymentStatus: "paid",
+            paymentMethod: "online"
+        }).lean()
+    ]);
 
-    if (status !== "captured" || captured !== true) {
-        throw new AppError(400, "Payment Is Not Captured");
-    }
-
-    if (amount !== paymentAttempt.amountPaise) {
-        throw new AppError(400, "Payment Amount Mismatch");
-    }
-
-    if (currency !== paymentAttempt.currency) {
-        throw new AppError(400, "Payment Currency Mismatch");
-    }
-
-    if (order_id !== paymentAttempt.providerOrderId) {
-        throw new AppError(400, "Payment Order ID Mismatch");
-    }
-
-    return {
-        razorpayPaymentId: id,
-        razorpayOrderId: order_id
-    };
+    return Boolean(payment && order);
 };
 
 // -----------
 // -------------- 
 
+// -----------
+// -------------- 
 
  const webHook = async (req, res) => {
     
@@ -135,6 +130,7 @@
 });
 
 await webhookEvent.save({ session });
+
         const freshPaymentAttempt = await PaymentAttempt.findOneAndUpdate(
   {
                 _id: paymentAttempt._id,
@@ -157,9 +153,25 @@ await webhookEvent.save({ session });
                 runValidators: true
             });
 
-        if(!freshPaymentAttempt){
-            throw new AppError(400 , "Payment is Already Processed Once")
-        }
+      if (!freshPaymentAttempt) {
+    await session.abortTransaction();
+
+    const alreadyCompleted = await isPaymentAlreadyCompleted(
+        paymentAttempt._id,
+        razorpayPaymentId
+    );
+
+    if (alreadyCompleted) {
+        return res.status(200).json(
+            new ApiResponse(200, "Payment already processed successfully")
+        );
+    }
+
+    throw new AppError(
+        409,
+        "Payment processing conflict. Reconciliation required."
+    );
+}
         const updatePayment = await Payment.findOneAndUpdate(
             {
                 _id : freshPaymentAttempt.payment,
@@ -242,26 +254,51 @@ if (eventUpdate.matchedCount !== 1) {
     );
 
 
-    }catch(err){
-       if (session.inTransaction()) {
-      await session.abortTransaction();
-    }   
-  const isDuplicateWebhookEvent =
-    err.code === 11000 &&
-    err.keyPattern?.provider === 1 &&
-    err.keyPattern?.eventId === 1;
+   } catch (err) {
 
-if (isDuplicateWebhookEvent) {
-    return res.status(200).json(
-        new ApiResponse(200, "Duplicate webhook event ignored")
-    );
-}
-            throw err;
-        
-    }finally{
-        await session.endSession();
+    if (session.inTransaction()) {
+        await session.abortTransaction();
     }
-    
+
+    // 1. Duplicate webhook event
+    const isDuplicateWebhookEvent =
+        err.code === 11000 &&
+        err.keyPattern?.provider === 1 &&
+        err.keyPattern?.eventId === 1;
+
+    if (isDuplicateWebhookEvent) {
+        return res.status(200).json(
+            new ApiResponse(200, "Duplicate webhook event ignored")
+        );
+    }
+
+    // 2. Transaction conflict
+    const isTransactionConflict =
+        err.hasErrorLabel?.("TransientTransactionError") ||
+          err.hasErrorLabel?.("UnknownTransactionCommitResult") ||
+        err.code === 112;
+
+    if (isTransactionConflict) {
+        const alreadyCompleted = await isPaymentAlreadyCompleted(
+            paymentAttempt._id,
+            razorpayPaymentId
+        );
+
+        if (alreadyCompleted) {
+            return res.status(200).json(
+                new ApiResponse(
+                    200,
+                    "Payment already processed successfully"
+                )
+            );
+        }
+    }
+
+    throw err;
+
+} finally {
+    await session.endSession();
+}
     };
 
     export { webHook };
