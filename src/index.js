@@ -10,6 +10,8 @@ import {socketAuth} from './socket/socketAuth.js'
 import { initSocket } from './socket/socket.js';
 import User from './models/user.model.js';
 import startWorker from './workers/orderExpiration.worker.js';
+import redisClient from "./config/redis.js";
+
 
 const server = http.createServer(app);
 
@@ -65,12 +67,13 @@ const PORT = process.env.PORT || 4000
 const connectServer = async()=>{
     try{
        await connectDb();
+   
         console.log("PORT:", PORT);
         console.log("APP LOADED");
        server.listen( PORT ,()=>{
         console.log(`Server is running on : ${PORT}`)
        startWorker();
-
+    
        })
 
     }catch(err){

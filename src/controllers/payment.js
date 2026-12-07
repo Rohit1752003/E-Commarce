@@ -2,13 +2,11 @@ import Order from "../models/order.model.js";
 import Payment from "../models/payment.model.js";
 import AppError from "../utils/apiError.js";
 import ApiResponse from "../utils/apiResponce.js";
-import User from "../models/user.model.js";
 import razorpay from "../config/razorPay.js";
 import mongoose from "mongoose";
-import Product from "../models/product.model.js";
 import PaymentAttempt from "../models/payment_Attempt.model.js";
 import crypto from "crypto";
-import { AsyncResource } from "async_hooks";
+
 
 // -----------
 //           //
@@ -303,7 +301,7 @@ if (attemptsUsed >= MAX_PAYMENT_ATTEMPTS) {
         "Maximum payment attempts reached. Please create a new order."
     );
 }
-return {attemptsUsed}
+return true
 }
 
 
@@ -311,7 +309,7 @@ return {attemptsUsed}
 //           //
 // -----------
 const createPayment = async (req, res) => {
-    const { orderId } = req.body;
+    const { orderId } = req.params;
     const userId = req.userId;
 
     // -----------------------------------------
@@ -479,7 +477,7 @@ let shouldCreateNewAttempt = false;
 if (!latestPaymentAttempt) {
 
     shouldCreateNewAttempt = true;
-     const {attemptsUsed} = await checkPaymentAttempt(lockedPayment , userId , order)
+     await checkPaymentAttempt(lockedPayment , userId , order)
 }
 
 // CASE 2: Previous attempt failed or expired
@@ -488,7 +486,7 @@ else if (
 ) {
 
     shouldCreateNewAttempt = true;
-    const {attemptsUsed} = await checkPaymentAttempt(lockedPayment , userId , order)
+    await checkPaymentAttempt(lockedPayment , userId , order)
 
 }
 
@@ -692,9 +690,11 @@ const verifyPayment = async(req , res)=>{
         
 
          const order = await Order.findOne({
-            _id: orderId,
-            user:userId 
-           
+           _id: order._id,
+            user: userId,
+            paymentStatus: "paid",
+            paymentMethod: "online",
+                
         })
 
         if(!order)throw new AppError(404 , "Order DOes not Exist");
@@ -718,27 +718,34 @@ const verifyPayment = async(req , res)=>{
 
         if(!paymentAttempt)throw new AppError(404 , "Payment Attempt Does not Exist");  
         
-          // Both already paid: idempotent success
+      
+      
+        // Both already paid: idempotent success
         if (
-        payment.status === "paid" && paymentAttempt.status === "paid" ) {
-            if ( paymentAttempt.providerPaymentId !== razorpay_payment_id) {
-            throw new AppError(409, "Payment ID mismatch. Reconciliation required.");
-        }
-        return res.status(200).json(
-            new ApiResponse(200, "Payment is Already Verified")
-        );
-        }
+  payment.status === "paid" &&
+  paymentAttempt.status === "captured"
+) {
+  if (paymentAttempt.providerPaymentId !== razorpay_payment_id) {
+    throw new AppError(
+      409,
+      "Payment ID mismatch. Reconciliation required."
+    );
+  }
+  if (
+  payment.status === "paid" ||
+  paymentAttempt.status === "captured"
+) {
+  throw new AppError(
+    409,
+    "Inconsistent Payment State. Reconciliation Required."
+  );
+}
 
-        // Inconsistent state: reconciliation required
-        if (
-        payment.status === "paid" ||
-        paymentAttempt.status === "paid"
-        ) {
-        throw new AppError(
-            409,
-            "Inconsistent Payment State. Reconciliation Required."
-        );
-        }
+ 
+  return res.status(200).json(
+    new ApiResponse(200, "Payment is Already Verified")
+  );
+}
 
 
         
@@ -755,13 +762,15 @@ const verifyPayment = async(req , res)=>{
        
             
           const order = await Order.findOneAndUpdate({
-                user : userId ,
-                _id : orderId,
-                paymentMethod : "online" ,
-                paymentStatus : "pending" ,
+               user: userId,
+                _id: orderId,
+                paymentMethod: "online",
+                paymentStatus: "pending",
+                orderStatus: "pending",
+                paymentDeadline: { $gt: new Date() },
             }, {
                 $set: { paymentStatus: "paid"}  ,
-                $unset : { deadline : 1 }
+                $unset : { paymentDeadline : 1 }
             }, {
                 new: true
             }).session(session);
@@ -790,9 +799,11 @@ const verifyPayment = async(req , res)=>{
                 payment : payment._id , 
                 order: orderId,
                status: { $in: ["created", "pending"] },
-                providerOrderId : razorpay_order_id,         
+                providerOrderId : razorpay_order_id,   
+                user: userId,
+                provider: "razorpay",      
             }, {
-                $set: { status: "paid", providerPaymentId: razorpay_payment_id,},
+                $set: { status: "captured", providerPaymentId: razorpay_payment_id,},
                 $unset: {  expiresAt: 1 }
             }, {
                 new: true
@@ -807,6 +818,7 @@ const verifyPayment = async(req , res)=>{
                  if (session.inTransaction()) {
                  await session.abortTransaction(); 
                 }
+                throw err
             }finally{
                 await session.endSession()
             }

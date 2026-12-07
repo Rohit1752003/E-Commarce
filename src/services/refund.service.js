@@ -1,25 +1,33 @@
-
+import Payment from "../models/payment.model";
+import ApiResponse from "../utils/apiResponce.js";
+import AppError from "../utils/apiError.js";
 
   const refundService = async (paymentId) => {
-  
-    const payment = await Payment.findOne({
-      _id: paymentId,
-    refundStatus: { $in: ["pending", "failed"] },
-      recoveryStatus: "refund_pending",
-      status: "paid",
-    });
-    if(!payment) {
-      throw new AppError(
-        404,
-        "Payment not found"
-      );
-    }
-    if(payment.providerPaymentId === null || payment.providerPaymentId === undefined) {
-      throw new AppError(
-        400,
-        "Payment does not have a provider payment ID"
-      );
-    }
+  const payment = await Payment.findOne({
+  _id: paymentId,
+  refundStatus: { $in: ["pending", "failed"] },
+  recoveryStatus: "refund_pending",
+  status: "paid",
+});
+
+if (!payment) {
+  throw new AppError(404, "Payment not found");
+}
+
+const paymentAttempt = await PaymentAttempt.findOne({
+  payment: payment._id,
+  order: payment.order,
+  provider: "razorpay",
+  status: "captured",
+});
+
+if (!paymentAttempt || !paymentAttempt.providerPaymentId) {
+  throw new AppError(
+    400,
+    "Captured payment attempt not found"
+  );
+}
+
     let idempotencyKey = payment.refundIdempotencyKey;
 
   if (!idempotencyKey) {
@@ -33,7 +41,7 @@
   ).toString("base64");
 
   const response = await fetch(
-    `https://api.razorpay.com/v1/payments/${payment.providerPaymentId}/refund`,
+    `https://api.razorpay.com/v1/payments/${paymentAttempt.providerPaymentId}/refund`,
     {
       method: "POST",
       headers: {
@@ -42,8 +50,8 @@
         "X-Refund-Idempotency": payment.refundIdempotencyKey,
       },
       body: JSON.stringify({
-        amount: Math.round(payment.amount * 100),
-        receipt: String(payment._id),
+        amount: paymentAttempt.amountPaise ,
+        receipt: `refund_${payment._id}_${payment.refundAttempt}`,
         notes: { orderId: String(payment.order) },
       }),
     }
@@ -63,12 +71,13 @@
   if (refund.status === "processed") {
     update.refundStatus = "processed";
     update.recoveryStatus = "refunded";
-    update.status = "refunded";
-  } else if (refund.status === "failed") {
-    update.refundStatus = "failed";
-    update.recoveryStatus = "refund_pending";
-      update.refundAttempt = payment.refundAttempt + 1;
-  } else if (refund.status === "pending") {
+     update.status = "refunded";
+  }  else if (refund.status === "failed") {
+  update.refundStatus = "failed";
+  update.recoveryStatus = "refund_pending";
+  update.refundAttempt = payment.refundAttempt + 1;
+  update.refundIdempotencyKey = null;
+}else if (refund.status === "pending") {
     update.refundStatus = "processing";
     update.recoveryStatus = "refund_pending";
 
@@ -85,6 +94,7 @@
       _id: payment._id,
       refundStatus: { $in: ["pending", "failed"] },
       recoveryStatus: "refund_pending",
+      status: "paid",
     },
     {
       $set: update,

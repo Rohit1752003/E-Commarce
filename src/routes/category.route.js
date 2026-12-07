@@ -5,7 +5,8 @@ import {
     getAllCategory,
     getOneCategory,
     updateCategory,
-    deactivateCategory
+    deactivateCategory , 
+    getAllProductsByCategory
 } from "../controllers/category.js";
 
 import {
@@ -26,4 +27,5 @@ category.get('/' ,categoryQueryValidation ,  asyncHandler(getAllCategory));
 category.get('/:id' , asyncHandler(getOneCategory));
 category.patch('/update/:id' , verifyUser , isAdmin , updateCategoryValidation , asyncHandler(updateCategory));
 category.delete('/deactivet-category/:id' , verifyUser , isAdmin , asyncHandler(deactivateCategory));
+category.get('/:id/products' , asyncHandler(getAllProductsByCategory));
 export default category

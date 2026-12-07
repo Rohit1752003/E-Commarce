@@ -1,6 +1,7 @@
 import Category from '../models/category.model.js'
 import AppError from '../utils/apiError.js';
 import ApiResponse from '../utils/apiResponce.js';
+import Product from '../models/product.model.js';
 const createCategory = async(req , res)=>{
         const {name} = req.body
 
@@ -46,6 +47,22 @@ const getAllCategory = async(req , res)=>{
 
     
 }
+const getAllProductsByCategory = async(req , res)=>{
+    const {id} = req.params;
+    const category = await Category.findById(id)
+    
+    if(!category)throw new AppError(404 , "Category Does not Exist");
+
+    const products = await Product.find({category : id})
+
+    if(!products || products.length === 0)throw new AppError(404 , "No Products Found for this Category");
+
+    res.status(200).json(new ApiResponse(200 , "All Products Fetched for this Category" , products));
+
+
+
+
+}
 const getOneCategory = async (req , res)=>{
     const {id} = req.params;
     const find = await Category.findById(id);
@@ -86,4 +103,4 @@ const deactivateCategory = async (req, res)=>{
     
     res.status(200).json(new ApiResponse(200 , "Category deleted Succesfully"))
 }
-export {createCategory , getAllCategory , getOneCategory , updateCategory , deactivateCategory}
+export {createCategory , getAllCategory , getOneCategory , updateCategory , deactivateCategory ,getAllProductsByCategory}

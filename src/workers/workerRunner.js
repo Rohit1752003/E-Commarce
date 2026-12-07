@@ -1,4 +1,5 @@
 import worker from '.orderExpiration.worker.js';
+import refund from './refundPayment.worker';
 
 const startWorker = () => {
    
@@ -6,6 +7,8 @@ const startWorker = () => {
         try{
            
             await worker();
+            await refund();
+  
         }
         catch(err){
             console.error("Error in worker:", err);

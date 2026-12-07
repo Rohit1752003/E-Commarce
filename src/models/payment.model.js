@@ -44,7 +44,6 @@ const paymentSchema = new mongoose.Schema(
         "pending",
         "paid",
         "failed",
-        "refunded",
       ],
       default: "pending",
       required: true,
@@ -87,6 +86,19 @@ const paymentSchema = new mongoose.Schema(
 
 attemptCreationLockUntil: {
   type: Date,
+  default: null,
+},
+refundIdempotencyKey:{
+  type : String , 
+  default : null ,
+},
+refundAttempt: {
+  type: Number,
+  default: 0,
+  min: 0,
+},
+providerRefundId: {
+  type: String,
   default: null,
 },
   

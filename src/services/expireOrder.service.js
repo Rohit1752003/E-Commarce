@@ -67,6 +67,18 @@ const expireOrderService = async (orderId) => {
         if (!payment) {
             throw new AppError(409, "Payment is not eligible for expiration");
         }
+        // Prevent expiration if any payment attempt was already captured.
+const capturedAttempt = await PaymentAttempt.findOne({
+    payment: payment._id,
+    status: "captured"
+}).session(session);
+
+if (capturedAttempt) {
+    throw new AppError(
+        409,
+        "A payment attempt is already captured. Reconciliation required."
+    );
+}
 
         // 3. Expire only attempts that are still awaiting payment.
         // Do not change already captured attempts.
