@@ -12,7 +12,9 @@ redisClient.on('error', (err) => {
 redisClient.on('connect', () => {
   console.log('Connected to Redis');
 });
-
+redisClient.on('ready', () => {
+  console.log('Redis client is ready to use');
+});
 // Establish the connection immediately
 await redisClient.connect(); // dont wait to start the server, connect immediately 
 
