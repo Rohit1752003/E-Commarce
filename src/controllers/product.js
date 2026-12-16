@@ -7,19 +7,25 @@ import { deleteOnCloudinary, uploadOnCloudinary } from "../utils/cloudinary.js";
 import { response } from "express";
 import { getIO } from "../socket/socket.js";
 import cart from "../routes/cart.route.js";
+import mongoose from "mongoose";
+import redisClient from "../config/redis.js";
 
 const createProduct = async (req , res)=>{
 
         const {name ,description , price ,stock  , category } = req.body;
 
         const product  = await Product.findOne({name});
+
         if(product)throw new AppError(409 , "Product Already Exist")
+
         const categoryExist = await Category.findById(category);
         
         if (!categoryExist || categoryExist.isActive !==true) {
             throw new AppError(404, "Category Does not Exist");
         }
+
         const imgesUrls  = req.files || []
+
        if (imgesUrls.length === 0) {
     throw new AppError(400, "At least one image is required");
 }
@@ -44,14 +50,14 @@ const createProduct = async (req , res)=>{
                 url: image.secure_url,
                 publicId: image.public_id
             }));
-            const create = await Product.create({
+            const product = await Product.create({
             name , description , price , stock , category , images
         })
         const io = getIO();
         io.to("admins").emit('admin' , {
-            message : `New Product Added to System ${pro.name} and its Category is ${create.category}`
+            message : `New Product Added to System ${product.name} and its Category is ${product.category}`
         })
-        res.status(201).json(new ApiResponse(201 ,"Product Created Succesfully" , create ))
+        res.status(201).json(new ApiResponse(201 ,"Product Created Succesfully" , product ))
             }catch(err){
                  for(const id of uploadResposes)
                     await deleteOnCloudinary(id.public_id)
@@ -61,96 +67,187 @@ const createProduct = async (req , res)=>{
         }
        
 }
-const getAllProduct =  async (req , res)=>{
-    const {sort , search , page , limit } = req.query;
-    const filter = {isActive : true , stock :{ $gt:0 }}
-   const sortValue = sort || 'createdAt';
-    const sortDirection = sortValue.startsWith('-') ?-1 :1;
-    const sortField =  sortValue.startsWith('-')?sortValue.substring(1):sortValue
-    const sortOption = {
-        [sortField]:sortDirection
-    }
-    if(search){
-        filter.$or= [{
-            
-                name:{
-                    $regex : search,
-                     $options : 'i',
-                    },
-                },
-                {
-                description:{
-                    $regex :search , 
-                     $options: 'i'
-                }
+const getAllProduct = async (req, res) => {
+    const { sort, search, category, page = 1, limit = 10 } = req.query;
 
-            
-        }]
-    }
-      const skip = (page - 1)*limit;
-      
-        const totalProduct = await Product.countDocuments(filter);
-        const totalPages =Math.ceil(totalProduct / limit);
-    const product = await Product.find(filter).sort(sortOption).skip(skip).limit(limit)
-    res.status(200).json(new ApiResponse(200  , "Product Fetched Succesfully" , {
-        product , pagination :{
-            totalProduct ,
-            page , limit , 
-            totalPages ,
-           hasNextPage: page < totalPages,
-        hasPreviousPage: page > 1,
+    // Convert page & limit to numbers
+    const pageNum = Number(page);
+    const limitNum = Number(limit);
+
+    const filter = { isActive: true, stock: { $gt: 0 } };
+
+    // 1. Add category filtering (case-insensitive)
+    if (category) {
+        if(mongoose.isObjectIdOrHexString(category)){
+            filter.category = category;
         }
-    }))
-}
+        else {
+            const categoryDoc = await Category.findOne({ name: { $regex: `^${category}$`, $options: 'i' } });
+            if (categoryDoc) {
+                filter.category = categoryDoc._id;
+            }
+            if(!categoryDoc){
+                return res.status(404).json(new ApiResponse(404, "Category Does not Exist", []));
+            }
+        }
+        
+      
+    }
+
+    // 2. Fix $or array (each field needs its own separate object)
+    if (search) {
+        filter.$or = [
+            { name: { $regex: search, $options: 'i' } },
+            { description: { $regex: search, $options: 'i' } }
+          
+        ];
+    }
+
+    // Sorting
+    const sortValue = sort || '-createdAt';
+    const sortDirection = sortValue.startsWith('-') ? -1 : 1;
+    const sortField = sortValue.startsWith('-') ? sortValue.substring(1) : sortValue;
+    const sortOption = { [sortField]: sortDirection };
+
+    // Pagination
+    const skip = (pageNum - 1) * limitNum;
+    const totalProduct = await Product.countDocuments(filter);
+    const totalPages = Math.ceil(totalProduct / limitNum);
+
+    const product = await Product.find(filter)
+        .sort(sortOption).populate('category' , 'name')
+        .skip(skip)
+        .limit(limitNum);
+
+    res.status(200).json(
+        new ApiResponse(200, "Product Fetched Successfully", {
+            product,
+            pagination: {
+                totalProduct,
+                page: pageNum,
+                limit: limitNum,
+                totalPages,
+                hasNextPage: pageNum < totalPages,
+                hasPreviousPage: pageNum > 1,
+            }
+        })
+    );
+};
+
 
 const adminAllProduct =async(req , res)=>{
-      const {sort , search , page , limit } = req.query;
-    const filter = {}
-   const sortValue = sort || 'createdAt';
-    const sortDirection = sortValue.startsWith('-') ?-1 :1;
-    const sortField =  sortValue.startsWith('-')?sortValue.substring(1):sortValue
-    const sortOption = {
-        [sortField]:sortDirection
-    }
-    if(search){
-        filter.$or= [{
-            
-                name:{
-                    $regex : search,
-                     $options : 'i',
-                    },
-                },
-                {
-                description:{
-                    $regex :search , 
-                     $options: 'i'
-                }
 
-            
-        }]
-    }
-      const skip = (page - 1)*limit;
-      
-        const totalProduct = await Product.countDocuments(filter);
-        const totalPages =Math.ceil(totalProduct / limit);
-    const products = await Product.find(filter).sort(sortOption).skip(skip).limit(limit)
-    res.status(200).json(new ApiResponse(200  , "Product Fetched Succesfully" , {
-        products , pagination :{
-            totalProduct ,
-            page , limit , 
-            totalPages ,
-           hasNextPage: page < totalPages,
-        hasPreviousPage: page > 1,
+    const { sort, search, stock , isActive , category, page = 1, limit = 10 } = req.query;
+
+    // Convert page & limit to numbers
+    const pageNum = Number(page);
+    const limitNum = Number(limit);
+
+    const filter = {};
+
+    // 1. Add category filtering (case-insensitive)
+   // 1. Add category filtering (case-insensitive)
+    if (category) {
+        if(mongoose.isObjectIdOrHexString(category)){
+            filter.category = category;
         }
-    }))
+        else {
+            const categoryDoc = await Category.findOne({ name: { $regex: `^${category}$`, $options: 'i' } });
+            if (categoryDoc) {
+                filter.category = categoryDoc._id;
+            }
+            if(!categoryDoc){
+                return res.status(404).json(new ApiResponse(404, "Category Does not Exist", []));
+            }
+        }
+        
+      
+    }
+
+    // 2. Fix $or array (each field needs its own separate object)
+    if (search) {
+        filter.$or = [
+            { name: { $regex: search, $options: 'i' } },
+            { description: { $regex: search, $options: 'i' } },
+            {stock : {$regex: search , $options : 'i'}},
+            {isActive : {$regex: search , $options : 'i'}}
+           
+        ];
+    }
+
+    // Sorting
+    const sortValue = sort || '-createdAt';
+    const sortDirection = sortValue.startsWith('-') ? -1 : 1;
+    const sortField = sortValue.startsWith('-') ? sortValue.substring(1) : sortValue;
+    const sortOption = { [sortField]: sortDirection };
+
+    // Pagination
+    const skip = (pageNum - 1) * limitNum;
+    const totalProduct = await Product.countDocuments(filter);
+    const totalPages = Math.ceil(totalProduct / limitNum);
+
+    const product = await Product.find(filter)
+        .sort(sortOption).populate('category' , 'name')
+        .skip(skip)
+        .limit(limitNum);
+
+    res.status(200).json(
+        new ApiResponse(200, "Product Fetched Successfully", {
+            product,
+            pagination: {
+                totalProduct,
+                page: pageNum,
+                limit: limitNum,
+                totalPages,
+                hasNextPage: pageNum < totalPages,
+                hasPreviousPage: pageNum > 1,
+            }
+        })
+    );
+
 }
 
 const getOneProduct  = async (req , res)=>{
     const {id} = req.params;
-    const product = await Product.findById(id).populate('category')
+    if(!mongoose.isObjectIdOrHexString(id)){
+       throw new AppError(400 , "Invalid Product Id")
+    }
+    const cacheKey = `product:${id}`;
+    const ttl = 600
+
+    try{
+        if(redisClient?.isOpen){
+            const cachedProduct = await redisClient.get(cacheKey);
+            if(cachedProduct){
+                const product = JSON.parse(cachedProduct);
+                console.log("Product fetched from Redis cache");
+                return res.status(200).json(new ApiResponse(200 , "Product Fetch Succesfully" , product))
+            }
+        }
+    }catch(err){
+        console.error("Redis error:", err.message);
+    }
+
+    const product = await Product.findOne({
+        _id: id,
+        stock : {$gt:0},
+        isActive : true
+    }).populate('category');
     if(!product)throw new AppError(404 , "Product Does not Exist")
+
+    try{
+        if(redisClient?.isOpen){
+            await redisClient.set(cacheKey , JSON.stringify(product) , {
+                EX : ttl
+            })
+        }
+    }catch(err){
+        console.error("Redis error:", err.message);
+    }
     res.status(200).json(new ApiResponse(200 , "Product Fetch Succesfully" , product))
 }
+
+
 const updateProduct = async(req , res)=>{
     const {id} = req.params;
    
@@ -197,6 +294,15 @@ const updateProduct = async(req , res)=>{
             runValidators: true
         }
     ).populate("category");
+    
+    const cacheKey = `product:${id}`;
+    try {
+        if (redisClient?.isOpen ) {
+            await redisClient.del(cacheKey);
+        }
+    } catch (err) {
+        console.error("Redis error:", err.message);
+    }
 
     return res.status(200).json(
         new ApiResponse(
@@ -214,6 +320,14 @@ const deleteProduct = async(req , res)=>{
     product.isActive = false;
     product.stock = 0;
    await  product.save()
+    const cacheKey = `product:${id}`;
+    try {
+        if (redisClient?.isOpen ) {
+            await redisClient.del(cacheKey);
+        }
+    } catch (err) {
+        console.error("Redis error:", err.message);
+    }
     res.status(200).json(new ApiResponse(200 ,"Product Deactivated Succesfully "))
 }
 const upadteProductImg = async(req, res)=>{
