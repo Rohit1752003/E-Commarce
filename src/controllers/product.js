@@ -9,6 +9,9 @@ import { getIO } from "../socket/socket.js";
 import cart from "../routes/cart.route.js";
 import mongoose from "mongoose";
 import redisClient from "../config/redis.js";
+import crypto from "crypto";
+import { json, number } from "zod";
+import cartSchema from "../validators/cart.validators.js";
 
 const createProduct = async (req , res)=>{
 
@@ -57,6 +60,12 @@ const createProduct = async (req , res)=>{
         io.to("admins").emit('admin' , {
             message : `New Product Added to System ${product.name} and its Category is ${product.category}`
         })
+        try{
+            if(redisClient?.isOpen){
+            await redisClient.incr("products:version");
+        }}catch(err){
+            console.error("Redis error:", err.message); 
+        }
         res.status(201).json(new ApiResponse(201 ,"Product Created Succesfully" , product ))
             }catch(err){
                  for(const id of uploadResposes)
@@ -70,70 +79,191 @@ const createProduct = async (req , res)=>{
 const getAllProduct = async (req, res) => {
     const { sort, search, category, page = 1, limit = 10 } = req.query;
 
-    // Convert page & limit to numbers
     const pageNum = Number(page);
     const limitNum = Number(limit);
 
-    const filter = { isActive: true, stock: { $gt: 0 } };
-
-    // 1. Add category filtering (case-insensitive)
-    if (category) {
-        if(mongoose.isObjectIdOrHexString(category)){
-            filter.category = category;
-        }
-        else {
-            const categoryDoc = await Category.findOne({ name: { $regex: `^${category}$`, $options: 'i' } });
-            if (categoryDoc) {
-                filter.category = categoryDoc._id;
-            }
-            if(!categoryDoc){
-                return res.status(404).json(new ApiResponse(404, "Category Does not Exist", []));
-            }
-        }
-        
-      
+    // Validate pagination
+    if (
+        !Number.isInteger(pageNum) ||
+        !Number.isInteger(limitNum) ||
+        pageNum < 1 ||
+        limitNum < 1
+    ) {
+        throw new AppError(400, "Invalid pagination values");
     }
 
-    // 2. Fix $or array (each field needs its own separate object)
-    if (search) {
+    // Normalize query parameters
+    const normalizedCategory = category?.trim().toLowerCase();
+    const normalizedSearch = search?.trim();
+
+    const filter = {
+        isActive: true,
+        stock: { $gt: 0 }
+    };
+
+    const defaultSort = sort || "-createdAt";
+
+    // Query used for cache-key generation
+    const query = {
+        category: normalizedCategory || "all",
+        sort: defaultSort,
+        limit: limitNum,
+        page: pageNum,
+        search: normalizedSearch || "none"
+    };
+
+    const hashedKey = crypto
+        .createHash("sha256")
+        .update(JSON.stringify(query))
+        .digest("hex");
+
+    const versionKey = "products:version";
+
+    let version;
+    let cacheAvailable = false;
+
+    // Get listing cache version
+    try {
+        if (redisClient?.isOpen) {
+            await redisClient.set(versionKey, "1", { NX: true });
+
+            const currentVersion = await redisClient.get(versionKey);
+            const parsedVersion = Number(currentVersion);
+
+            if (
+                currentVersion !== null &&
+                Number.isSafeInteger(parsedVersion) &&
+                parsedVersion >= 1
+            ) {
+                version = parsedVersion;
+                cacheAvailable = true;
+            }
+        }
+    } catch (err) {
+        console.error("Redis version error:", err.message);
+    }
+
+    const cacheKey = cacheAvailable
+        ? `products:v${version}:${hashedKey}`
+        : null;
+
+    // Check Redis cache
+    try {
+        if (cacheAvailable && redisClient?.isOpen) {
+            const cacheData = await redisClient.get(cacheKey);
+
+            if (cacheData) {
+                return res.status(200).json(
+                    new ApiResponse(
+                        200,
+                        "All products fetched successfully",
+                        JSON.parse(cacheData)
+                    )
+                );
+            }
+        }
+    } catch (err) {
+        console.error("Cache read error:", err.message);
+    }
+
+    // Category filtering
+    if (normalizedCategory) {
+        if (mongoose.isObjectIdOrHexString(normalizedCategory)) {
+            filter.category = normalizedCategory;
+        } else {
+            const categoryDoc = await Category.findOne({
+                name: {
+                    $regex: `^${normalizedCategory}$`,
+                    $options: "i"
+                }
+            });
+
+            if (!categoryDoc) {
+                return res.status(404).json(
+                    new ApiResponse(404, "Category Does not Exist", [])
+                );
+            }
+
+            filter.category = categoryDoc._id;
+        }
+    }
+
+    // Search filtering
+    if (normalizedSearch) {
         filter.$or = [
-            { name: { $regex: search, $options: 'i' } },
-            { description: { $regex: search, $options: 'i' } }
-          
+            {
+                name: {
+                    $regex: normalizedSearch,
+                    $options: "i"
+                }
+            },
+            {
+                description: {
+                    $regex: normalizedSearch,
+                    $options: "i"
+                }
+            }
         ];
     }
 
     // Sorting
-    const sortValue = sort || '-createdAt';
-    const sortDirection = sortValue.startsWith('-') ? -1 : 1;
-    const sortField = sortValue.startsWith('-') ? sortValue.substring(1) : sortValue;
-    const sortOption = { [sortField]: sortDirection };
+    const sortDirection = defaultSort.startsWith("-") ? -1 : 1;
+
+    const sortField = defaultSort.startsWith("-")
+        ? defaultSort.substring(1)
+        : defaultSort;
+
+    const sortOption = {
+        [sortField]: sortDirection
+    };
 
     // Pagination
     const skip = (pageNum - 1) * limitNum;
+
     const totalProduct = await Product.countDocuments(filter);
     const totalPages = Math.ceil(totalProduct / limitNum);
 
     const product = await Product.find(filter)
-        .sort(sortOption).populate('category' , 'name')
+        .sort(sortOption)
+        .populate("category", "name")
         .skip(skip)
         .limit(limitNum);
 
-    res.status(200).json(
-        new ApiResponse(200, "Product Fetched Successfully", {
-            product,
-            pagination: {
-                totalProduct,
-                page: pageNum,
-                limit: limitNum,
-                totalPages,
-                hasNextPage: pageNum < totalPages,
-                hasPreviousPage: pageNum > 1,
-            }
-        })
+    const response = {
+        product,
+        pagination: {
+            totalProduct,
+            page: pageNum,
+            limit: limitNum,
+            totalPages,
+            hasNextPage: pageNum < totalPages,
+            hasPreviousPage: pageNum > 1
+        }
+    };
+
+    // Store response in Redis
+    const ttl = 200;
+
+    try {
+        if (cacheAvailable && redisClient?.isOpen) {
+            await redisClient.set(
+                cacheKey,
+                JSON.stringify(response),
+                { EX: ttl }
+            );
+        }
+    } catch (err) {
+        console.error("Cache write error:", err.message);
+    }
+
+    return res.status(200).json(
+        new ApiResponse(
+            200,
+            "Product Fetched Successfully",
+            response
+        )
     );
 };
-
 
 const adminAllProduct =async(req , res)=>{
 
@@ -169,9 +299,8 @@ const adminAllProduct =async(req , res)=>{
         filter.$or = [
             { name: { $regex: search, $options: 'i' } },
             { description: { $regex: search, $options: 'i' } },
-            {stock : {$regex: search , $options : 'i'}},
-            {isActive : {$regex: search , $options : 'i'}}
-           
+            { stock: { $regex: search, $options: 'i' } },
+            { isActive: { $regex: search, $options: 'i' } }
         ];
     }
 
@@ -248,45 +377,58 @@ const getOneProduct  = async (req , res)=>{
 }
 
 
-const updateProduct = async(req , res)=>{
-    const {id} = req.params;
-   
-    const product = await Product.findById(id)
-    if(!product)throw new AppError(404 , "Product Does not Exist");
-    const {name , price , stock , category , description , isActive}= req.body;
-    const updateData = {}
-     if (name !== undefined) {
-        updateData.name = name;
+const updateProduct = async (req, res) => {
+    const { id } = req.params;
+
+    if (!mongoose.isObjectIdOrHexString(id)) {
+        throw new AppError(400, "Invalid Product Id");
     }
 
-    if (description !== undefined) {
-        updateData.description = description;
+    const product = await Product.findById(id);
+
+    if (!product) {
+        throw new AppError(404, "Product Does not Exist");
     }
 
-    if (price !== undefined) {
-        updateData.price = price;
-    }
+    const {
+        name,
+        price,
+        stock,
+        category,
+        description,
+        isActive
+    } = req.body;
 
-    if (stock !== undefined) {
-        updateData.stock = stock;
-    }
+    const updateData = {};
 
-    if (isActive !== undefined) {
-        updateData.isActive = isActive;
-    }
+    if (name !== undefined) updateData.name = name;
+    if (description !== undefined) updateData.description = description;
+    if (price !== undefined) updateData.price = price;
+    if (stock !== undefined) updateData.stock = stock;
+    if (isActive !== undefined) updateData.isActive = isActive;
 
-    if(category !== undefined){
+    if (category !== undefined) {
         const existCategory = await Category.findOne({
-            _id:category ,
-            isActive : true
-        })
+            _id: category,
+            isActive: true
+        });
+
         if (!existCategory) {
-            throw new AppError(404, "Category Does not Exist or is Inactive");
+            throw new AppError(
+                404,
+                "Category Does not Exist or is Inactive"
+            );
         }
 
         updateData.category = category;
     }
-      const updatedProduct = await Product.findByIdAndUpdate(
+
+    // Reject empty updates
+    if (Object.keys(updateData).length === 0) {
+        throw new AppError(400, "Provide at least one field to update");
+    }
+
+    const updatedProduct = await Product.findByIdAndUpdate(
         id,
         updateData,
         {
@@ -294,10 +436,17 @@ const updateProduct = async(req , res)=>{
             runValidators: true
         }
     ).populate("category");
-    
+
+    if (!updatedProduct) {
+        throw new AppError(404, "Product Does not Exist");
+    }
+
+    // Invalidate caches
     const cacheKey = `product:${id}`;
+
     try {
-        if (redisClient?.isOpen ) {
+        if (redisClient?.isOpen) {
+            await redisClient.incr("products:version");
             await redisClient.del(cacheKey);
         }
     } catch (err) {
@@ -309,74 +458,172 @@ const updateProduct = async(req , res)=>{
             200,
             "Product Updated Successfully",
             updatedProduct
-        ))
-   
-}
+        )
+    );
+};
 
-const deleteProduct = async(req , res)=>{
-    const {id} = req.params;
-    const product = await Product.findById(id)
-    if(!product)throw new AppError(404 , "Product Does not Exist");
-    product.isActive = false;
-    product.stock = 0;
-   await  product.save()
+const deleteProduct = async (req, res) => {
+    const { id } = req.params;
+
+    if (!mongoose.isObjectIdOrHexString(id)) {
+        throw new AppError(400, "Invalid Product ID");
+    }
+
+    const { wantToChangeIsActive, wantToChangeStock } = req.body;
+
+    const product = await Product.findById(id);
+
+    if (!product) {
+        throw new AppError(404, "Product Does not Exist");
+    }
+
+    const updateData = {};
+
+    if (wantToChangeIsActive !== undefined) {
+        updateData.isActive = wantToChangeIsActive;
+    }
+
+    if (wantToChangeStock !== undefined) {
+        updateData.stock = wantToChangeStock;
+    }
+
+    // Reject empty updates
+    if (Object.keys(updateData).length === 0) {
+        throw new AppError(400, "Provide at least one field to update");
+    }
+
+    const updatedProduct = await Product.findOneAndUpdate(
+        {
+            _id: id,
+            $or: [
+                { isActive: true },
+                { stock: { $gt: 0 } }
+            ]
+        },
+        {
+            $set: updateData
+        },
+        {
+            new: true,
+            runValidators: true
+        }
+    );
+
+    if (!updatedProduct) {
+        throw new AppError(
+            404,
+            "Product Does not Exist or is already deactivated"
+        );
+    }
+
+    // Invalidate caches
     const cacheKey = `product:${id}`;
+
     try {
-        if (redisClient?.isOpen ) {
+        if (redisClient?.isOpen) {
+            await redisClient.incr("products:version");
             await redisClient.del(cacheKey);
         }
     } catch (err) {
         console.error("Redis error:", err.message);
     }
-    res.status(200).json(new ApiResponse(200 ,"Product Deactivated Succesfully "))
-}
-const upadteProductImg = async(req, res)=>{
-    const imgesUrls = req.files ;
-    const {id} = req.params;
-    const find = await Product.findById(id)
-    if(!find)throw new AppError(404 , "Product Does not Exist")
-   let uploadResposes = []
-   if(!imgesUrls || imgesUrls.length === 0)throw new AppError(400 , "Please Provide at Least one Img")
-        if(imgesUrls){
-            try{
-                 for(const img of imgesUrls ){
-                 const responce = await uploadOnCloudinary(img.path)
-                 uploadResposes.push(responce)
 
-            }
-            }catch(err){
-                    for(const id of uploadResposes)
-                    await deleteOnCloudinary(id.public_id)
-                throw new AppError(500 , "upload Failed")
-            }
-           
+    return res.status(200).json(
+        new ApiResponse(
+            200,
+            "Product Deactivated Successfully",
+            updatedProduct
+        )
+    );
+};
+const upadteProductImg = async (req, res) => {
+    const imgesUrls = req.files;
+    const { id } = req.params;
+
+    if (!mongoose.isObjectIdOrHexString(id)) {
+        throw new AppError(400, "Invalid Product Id");
+    }
+
+    const find = await Product.findById(id);
+
+    if (!find) {
+        throw new AppError(404, "Product Does not Exist");
+    }
+
+    if (!imgesUrls || imgesUrls.length === 0) {
+        throw new AppError(400, "Please Provide at Least one Img");
+    }
+
+    let uploadResposes = [];
+
+    // Upload images
+    try {
+        for (const img of imgesUrls) {
+            const response = await uploadOnCloudinary(img.path);
+            uploadResposes.push(response);
         }
-            try{
-                const images = [
-                ...find.images,
-                ...uploadResposes.map((image) => ({
-                url: image.secure_url,
-                publicId: image.public_id
-            }))
-            ];
-            const updateImg = await Product.findByIdAndUpdate(id , {
-          images
-        } ,  {
-            new: true,
-            runValidators: true
-        }).populate('category')
-        res.status(201).json(new ApiResponse(201 ,"Product Imges Updated  Succesfully" , updateImg ))
-            }catch(err){
-                 for(const id of uploadResposes)
-                    await deleteOnCloudinary(id.public_id)
-                throw new AppError(500 , "Cannot be uploaded")
-                
+    } catch (err) {
+        for (const image of uploadResposes) {
+            await deleteOnCloudinary(image.public_id);
+        }
+
+        throw new AppError(500, "Upload Failed");
+    }
+
+    const images = [
+        ...find.images,
+        ...uploadResposes.map((image) => ({
+            url: image.secure_url,
+            publicId: image.public_id
+        }))
+    ];
+
+    // Update MongoDB
+    let updateImg;
+
+    try {
+        updateImg = await Product.findByIdAndUpdate(
+            id,
+            { images },
+            {
+                new: true,
+                runValidators: true
             }
-            
-        
+        ).populate("category");
 
+        if (!updateImg) {
+            throw new AppError(404, "Product Does not Exist");
+        }
+    } catch (err) {
+        for (const image of uploadResposes) {
+            await deleteOnCloudinary(image.public_id);
+        }
 
-}
+        if (err instanceof AppError) {
+            throw err;
+        }
+
+        throw new AppError(500, "Cannot update product images");
+    }
+
+    // Invalidate Redis separately
+    try {
+        if (redisClient?.isOpen) {
+            await redisClient.incr("products:version");
+            await redisClient.del(`product:${id}`);
+        }
+    } catch (err) {
+        console.error("Redis error:", err.message);
+    }
+
+    return res.status(201).json(
+        new ApiResponse(
+            201,
+            "Product Images Updated Successfully",
+            updateImg
+        )
+    );
+};
 const removeImgOnUpdate = async (req, res) => {
     const { id } = req.params;
     const { publicId: publicIds = [] } = req.body;
@@ -424,6 +671,16 @@ const removeImgOnUpdate = async (req, res) => {
         );
 
         await product.save();
+
+         const cacheKey = `product:${id}`;
+        try{
+        if(redisClient?.isOpen){
+            await redisClient.incr("products:version");
+                    await redisClient.del(cacheKey);
+                }
+        }  catch(err){
+            console.error("Redis error:", err.message);
+       }
 
         return res.status(200).json(
             new ApiResponse(
