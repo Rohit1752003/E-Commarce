@@ -8,7 +8,6 @@ const categorySchema = new mongoose.Schema(
             unique: true,
             trim: true,
         },
-
         isActive: {
             type: Boolean,
             default: true,
@@ -16,8 +15,17 @@ const categorySchema = new mongoose.Schema(
     },
     {
         timestamps: true,
+        toJSON: { virtuals: true },
+        toObject: { virtuals: true },
     }
 );
+
+// Define virtuals AFTER initializing the schema
+categorySchema.virtual("products", {
+    ref: "Product",
+    localField: "_id",
+    foreignField: "category",
+});
 
 const Category = mongoose.model("Category", categorySchema);
 

@@ -62,8 +62,10 @@ const createProduct = async (req , res)=>{
         })
         try{
             if(redisClient?.isOpen){
-            await redisClient.incr("products:version");
-        }}catch(err){
+                await redisClient.incr("categories:version");
+                await redisClient.incr("products:version");
+            }
+        }catch(err){
             console.error("Redis error:", err.message); 
         }
         res.status(201).json(new ApiResponse(201 ,"Product Created Succesfully" , product ))
@@ -446,7 +448,9 @@ const updateProduct = async (req, res) => {
 
     try {
         if (redisClient?.isOpen) {
+            await redisClient.incr("categories:version");
             await redisClient.incr("products:version");
+            await redisClient.del(`category:${product.category}`);
             await redisClient.del(cacheKey);
         }
     } catch (err) {
@@ -521,6 +525,8 @@ const deleteProduct = async (req, res) => {
 
     try {
         if (redisClient?.isOpen) {
+            await redisClient.incr("categories:version");
+            await redisClient.del(`category:${product.category}`);
             await redisClient.incr("products:version");
             await redisClient.del(cacheKey);
         }
@@ -609,7 +615,9 @@ const upadteProductImg = async (req, res) => {
     // Invalidate Redis separately
     try {
         if (redisClient?.isOpen) {
+            await redisClient.incr("categories:version");
             await redisClient.incr("products:version");
+            await redisClient.del(`category:${updateImg.category}`);
             await redisClient.del(`product:${id}`);
         }
     } catch (err) {
@@ -676,6 +684,8 @@ const removeImgOnUpdate = async (req, res) => {
         try{
         if(redisClient?.isOpen){
             await redisClient.incr("products:version");
+            await redisClient.incr("categories:version");
+            await redisClient.del(`category:${product.category}`);
                     await redisClient.del(cacheKey);
                 }
         }  catch(err){
